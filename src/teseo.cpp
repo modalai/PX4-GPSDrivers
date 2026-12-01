@@ -49,6 +49,7 @@
  *   LIV3 timestamps are 100% consistent across all tested captures.
  *  
  *
+ * Startup checks messages before querying or configuring the receiver.
  * LIV3 vs LIV4 detection:
  *   - PSTMPV present   -> LIV3 (vertical velocity only, ddd.d precision)
  *   - PSTMPVRAW present -> LIV4 (position + NED velocity, ddd.ddd precision)
@@ -59,6 +60,7 @@
 #include <math.h>
 #include <string.h>
 #include <ctime>
+#include <cstdarg>
 
 #include "teseo.h"
 
@@ -72,9 +74,344 @@
 GPSDriverTeseo::GPSDriverTeseo(GPSCallbackPtr callback, void *callback_user,
 			       sensor_gps_s *gps_position,
 			       satellite_info_s *satellite_info,
-			       float heading_offset) :
-	GPSDriverNMEA(callback, callback_user, gps_position, satellite_info, heading_offset)
+			       float heading_offset, TeseoStartupState *startup_state) :
+	GPSDriverNMEA(callback, callback_user, gps_position, satellite_info, heading_offset),
+	_startup_state(startup_state ? *startup_state : _local_startup_state)
 {
+}
+
+namespace
+{
+int hexDigit(char c)
+{
+	if (c >= '0' && c <= '9') { return c - '0'; }
+	if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+	if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+	return -1;
+}
+
+bool chipToken(const char *text, const char *token)
+{
+	const auto alphanumeric = [](char c) {
+		return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+	};
+	for (const char *p = text; (p = strstr(p, token)) != nullptr; ++p) {
+		if ((p == text || !alphanumeric(p[-1])) && !alphanumeric(p[strlen(token)])) { return true; }
+	}
+	return false;
+}
+} // namespace
+
+const char *GPSDriverTeseo::configVariantName(TeseoVariant variant)
+{
+	return variant == TeseoVariant::Liv3 ? "LIV3" : variant == TeseoVariant::Liv4 ? "LIV4" : "unknown";
+}
+
+unsigned GPSDriverTeseo::configTargetBaudrate(TeseoVariant variant)
+{
+	return variant == TeseoVariant::Liv4 ? 230400 : 115200;
+}
+
+uint16_t GPSDriverTeseo::configExpected(TeseoVariant variant)
+{
+	return Common | (variant == TeseoVariant::Liv4 ? PVRAW : PV);
+}
+
+void GPSDriverTeseo::configLogf(const char *format, ...)
+{
+	char message[192];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(message, sizeof(message), format, args);
+	va_end(args);
+	GPS_WARN("Teseo config: %s", message);
+}
+
+bool GPSDriverTeseo::configSend(const char *body)
+{
+	uint8_t checksum = 0;
+	for (const char *p = body; *p; ++p) { checksum ^= static_cast<uint8_t>(*p); }
+	char command[96];
+	const int size = snprintf(command, sizeof(command), "$%s*%02X\r\n", body, checksum);
+	if (size <= 0 || size >= static_cast<int>(sizeof(command))) { return false; }
+	return write(command, size) == size;
+}
+
+bool GPSDriverTeseo::configReadOnce(unsigned timeout_ms)
+{
+	uint8_t buffer[128];
+	const uint64_t before = gps_absolute_time();
+	const int size = read(buffer, sizeof(buffer), static_cast<int>(timeout_ms));
+	if (size < 0 || size > static_cast<int>(sizeof(buffer))) { _config_read_error = true; return false; }
+	for (int i = 0; i < size; ++i) { configConsume(buffer[i]); }
+	// Avoid spinning if the transport returns immediately.
+	if (gps_absolute_time() == before) { configSleep(1); }
+	return true;
+}
+
+void GPSDriverTeseo::configConsume(uint8_t byte)
+{
+	if (byte == '$') {
+		_config_length = 0;
+		_config_line[_config_length++] = '$';
+		return;
+	}
+	if (_config_length == 0) { return; }
+	if (_config_length >= sizeof(_config_line) - 1 || byte == '\r' || byte == '\n') {
+		_config_length = 0;
+		return;
+	}
+	_config_line[_config_length++] = static_cast<char>(byte);
+	// Finish after the checksum; CR/LF may be absent.
+	if (_config_length >= 5 && _config_line[_config_length - 3] == '*') {
+		_config_line[_config_length] = '\0';
+		configSentence();
+		_config_length = 0;
+	}
+}
+
+void GPSDriverTeseo::configSentence()
+{
+	uint8_t checksum = 0;
+	for (size_t i = 1; i < _config_length - 3; ++i) { checksum ^= static_cast<uint8_t>(_config_line[i]); }
+	const int hi = hexDigit(_config_line[_config_length - 2]);
+	const int lo = hexDigit(_config_line[_config_length - 1]);
+	if (hi < 0 || lo < 0 || checksum != ((hi << 4) | lo)) { return; }
+	++_config_valid_sentences;
+	_config_line[_config_length - 3] = '\0';
+
+	// Only inspect version and boot messages for chip IDs.
+	if (!strncmp(_config_line, "$PSTMVER,", 9) || !strncmp(_config_line, "$PSTMGETSWVER,", 14)
+	    || !strncmp(_config_line, "$GPTXT,", 7) || !strncmp(_config_line, "$GNTXT,", 7)) {
+		const bool liv3 = chipToken(_config_line, "STA8090");
+		const bool liv4 = chipToken(_config_line, "STA8041");
+		const TeseoVariant found = liv4 ? TeseoVariant::Liv4 : liv3 ? TeseoVariant::Liv3 : TeseoVariant::Unknown;
+		if ((liv3 && liv4) || (found != TeseoVariant::Unknown && _config_version != TeseoVariant::Unknown && found != _config_version)) {
+			_config_version_conflict = true;
+		} else if (found != TeseoVariant::Unknown) {
+			_config_version = found;
+		}
+	}
+
+	// Match full message IDs; PSTMPVRAW is not PSTMPV.
+	if (_config_length >= 10 && _config_line[6] == ',' && _config_line[1] == 'G') {
+		const char *id = _config_line + 3;
+		if (!strncmp(id, "RMC,", 4)) { _config_messages |= RMC; }
+		else if (!strncmp(id, "GGA,", 4)) { _config_messages |= GGA; }
+		else if (!strncmp(id, "GSA,", 4)) { _config_messages |= GSA; }
+		else if (!strncmp(id, "GST,", 4)) { _config_messages |= GST; }
+		else if (!strncmp(id, "GSV,", 4)) { _config_messages |= GSV; }
+	}
+	if (!strncmp(_config_line, "$PSTMKFCOV,", 11)) { _config_messages |= KFCOV; }
+	if (!strncmp(_config_line, "$PSTMPV,", 8)) { _config_messages |= PV; }
+	if (!strncmp(_config_line, "$PSTMPVRAW,", 11)) { _config_messages |= PVRAW; }
+
+	if (_config_query_id && !strncmp(_config_line, "$PSTMSETPAR,", 12)) {
+		char *end = nullptr;
+		const unsigned id = strtoul(_config_line + 12, &end, 10);
+		if (id == _config_query_id && end && *end == ',') {
+			const char *start = end + 1;
+			const unsigned long value = strtoul(start, &end, 16);
+			if (end != start && *end == '\0' && value <= UINT32_MAX) {
+				_config_query_value = static_cast<uint32_t>(value);
+				_config_query_received = true;
+			}
+		}
+	}
+}
+
+bool GPSDriverTeseo::configFindBaudrate(unsigned preferred)
+{
+	const unsigned candidates[] = {preferred, 115200, 230400, 9600, 38400, 57600, 460800, 19200};
+	for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+		const unsigned baud = candidates[i];
+		if (!baud) { continue; }
+		bool duplicate = false;
+		for (size_t j = 0; j < i; ++j) { duplicate |= candidates[j] == baud; }
+		if (duplicate) { continue; }
+		if (setBaudrate(baud) != 0) { continue; }
+		_config_length = 0;
+		_config_valid_sentences = 0;
+		_config_messages = 0;
+		configSleep(100);
+		const uint64_t until = gps_absolute_time() + 1500000;
+		while (gps_absolute_time() < until) {
+			if (!configReadOnce(50)) { break; }
+			if (_config_valid_sentences) {
+				_config_baudrate = baud;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+TeseoVariant GPSDriverTeseo::configIdentify()
+{
+	for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+		if (!configSend("PSTMGETSWVER,255")) { continue; }
+		const uint64_t until = gps_absolute_time() + VersionWaitMs * 1000ULL;
+		while (gps_absolute_time() < until) {
+			if (!configReadOnce(50)) { break; }
+			if (_config_version_conflict) { return TeseoVariant::Unknown; }
+			if (_config_version != TeseoVariant::Unknown) {
+				return _config_version;
+			}
+		}
+		// Keep delayed replies across attempts.
+	}
+	configLogf("receiver identification unavailable; trying LIV3 configuration");
+	return TeseoVariant::Unknown;
+}
+
+bool GPSDriverTeseo::configObserve(TeseoVariant variant, unsigned timeout_ms)
+{
+	_config_messages = 0;
+	_config_valid_sentences = 0;
+	_config_read_error = false;
+	const uint64_t until = gps_absolute_time() + timeout_ms * 1000ULL;
+	while (gps_absolute_time() < until) {
+		if (!configReadOnce(50)) { return false; }
+		if ((_config_messages & configExpected(variant)) == configExpected(variant)) { return true; }
+		if (variant == TeseoVariant::Unknown
+		    && (_config_messages & configExpected(TeseoVariant::Liv4)) == configExpected(TeseoVariant::Liv4)) { return true; }
+	}
+	return false;
+}
+
+bool GPSDriverTeseo::configGetParameter(unsigned id, uint32_t &value)
+{
+	_config_query_id = id;
+	for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+		_config_query_received = false;
+		char body[40];
+		snprintf(body, sizeof(body), "PSTMGETPAR,%u", id);
+		if (!configSend(body)) { continue; }
+		const uint64_t until = gps_absolute_time() + 2000000;
+		while (gps_absolute_time() < until) {
+			if (!configReadOnce(50)) { break; }
+			if (_config_query_received) {
+				value = _config_query_value;
+				_config_query_id = 0;
+				return true;
+			}
+		}
+	}
+	_config_query_id = 0;
+	configLogf("CDB %u read failed; will not overwrite an unknown bitfield", id);
+	return false;
+}
+
+bool GPSDriverTeseo::configSetParameter(unsigned id, const char *value)
+{
+	char body[64];
+	snprintf(body, sizeof(body), "PSTMSETPAR,%u,%s", id, value);
+	if (!configSend(body)) { return false; }
+	// Allow the receiver to process each command.
+	const uint64_t until = gps_absolute_time() + 350000;
+	while (gps_absolute_time() < until) { if (!configReadOnce(50)) { return false; } }
+	return true;
+}
+
+bool GPSDriverTeseo::configApplyProfile(TeseoVariant variant)
+{
+	// Apply the desired configuration while preserving unrelated bits.
+	struct Field { unsigned id; uint32_t set; uint32_t clear; uint32_t value; };
+	Field fields[] = {
+		{1200, 0x0051100c, 0x0faec8b0, 0},
+		{1201, 0x0808004e, 0x01920011, 0},
+		{1227, 0x040003c0, 0x00005817, 0},
+		{1228, variant == TeseoVariant::Liv4 ? 0x4000u : 1u, variant == TeseoVariant::Liv4 ? 0x2001u : 0x6000u, 0},
+		{1270, 0, 1, 0},
+		{1268, 0, 1, 0},
+	};
+	for (auto &field : fields) {
+		if (!configGetParameter(field.id, field.value)) { return false; }
+	}
+	for (const auto &field : fields) {
+		char value[16];
+		snprintf(value, sizeof(value), "0x%08lX", static_cast<unsigned long>((field.value | field.set) & ~field.clear));
+		if (!configSetParameter(field.id, value)) { return false; }
+	}
+	const char *baud = variant == TeseoVariant::Liv4 ? "0x0b" : "0x0a";
+	if (!configSetParameter(3102, baud) || !configSetParameter(1102, baud)
+	    || !configSetParameter(1130, "0x00")
+	    || !configSetParameter(1303, variant == TeseoVariant::Liv4 ? "1.000000e-01" : "2.000000e-01")
+	    || !configSetParameter(1257, "0x00000000") || !configSetParameter(1258, "0x00000000")
+	    || !configSetParameter(1121, "0x33") || !configSetParameter(1128, "0x03")) { return false; }
+
+	if (!configSend("PSTMSAVEPAR")) { return false; }
+	configSleep(1000);
+	if (!configSend("PSTMSRR")) { return false; }
+	configSleep(3000);
+	_config_baudrate = configTargetBaudrate(variant);
+	_config_length = 0;
+	if (setBaudrate(_config_baudrate) != 0) { return false; }
+	return true;
+}
+
+int GPSDriverTeseo::configFail(const char *reason)
+{
+	_startup_state.configuration_blocked = true;
+	configLogf("configuration failed: %s; passive retries only", reason);
+	return -1;
+}
+
+int GPSDriverTeseo::configure(unsigned &baudrate, const GPSConfig &config)
+{
+	if (config.output_mode != OutputMode::GPS) {
+		configLogf("ERROR: Teseo automatic configuration supports GPS output only");
+		return -1;
+	}
+	if (!configFindBaudrate(baudrate)) { return -1; }
+	baudrate = _config_baudrate;
+	// Check messages passively; no satellite fix or version query is needed.
+	TeseoVariant profile = _startup_state.complete ? _startup_state.variant : TeseoVariant::Unknown;
+	bool valid = configObserve(profile, ObserveMs);
+	if (valid && profile == TeseoVariant::Unknown) {
+		profile = (_config_messages & PVRAW) ? TeseoVariant::Liv4 : TeseoVariant::Liv3;
+	}
+	// After success or a failed configuration, only allow passive retries.
+	if (!valid && (_startup_state.complete || _startup_state.configuration_blocked)) {
+		return -1;
+	}
+	if (!valid) {
+		// Missing serial data is not evidence of an unconfigured receiver.
+		if (_config_read_error || !_config_valid_sentences) {
+			return -1;
+		}
+		if (!_startup_state.version_queried) {
+			_startup_state.variant = configIdentify();
+			_startup_state.version_queried = true;
+			if (_config_version_conflict) { return configFail("conflicting LIV3/LIV4 version responses"); }
+		}
+		profile = _startup_state.variant == TeseoVariant::Unknown ? TeseoVariant::Liv3 : _startup_state.variant;
+	}
+	while (!valid) {
+		bool &attempted = profile == TeseoVariant::Liv4 ? _startup_state.tried_liv4 : _startup_state.tried_liv3;
+		if (attempted) { return configFail("profile already attempted"); }
+		attempted = true;
+		configLogf("configuring %s", configVariantName(profile));
+		if (!configApplyProfile(profile)) { return configFail("configuration command/read/reconnect failed"); }
+		baudrate = _config_baudrate;
+		valid = configObserve(profile, VerifyMs);
+		if (valid) {
+			configLogf("%s configuration successful", configVariantName(profile));
+			break;
+		}
+		if (_startup_state.variant == TeseoVariant::Unknown && profile == TeseoVariant::Liv3
+		    && (_config_messages & Common) == Common && !(_config_messages & PV)) {
+			configLogf("LIV3 profile missing PSTMPV; trying LIV4 configuration once");
+			profile = TeseoVariant::Liv4;
+		} else {
+			return configFail("receiver did not produce expected message set after reboot");
+		}
+	}
+	_startup_state.variant = profile;
+	_startup_state.complete = true;
+	_is_liv4 = profile == TeseoVariant::Liv4;
+	_variant_detected = true;
+	return 0;
 }
 
 int GPSDriverTeseo::handleMessage(int len)

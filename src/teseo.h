@@ -38,12 +38,24 @@
  * Extends the base NMEA driver with Teseo proprietary messages
  * (PSTMPV, PSTMPVRAW, PSTMKFCOV) and epoch-aligned publishing.
  *
- * Automatically detects LIV3 vs LIV4 based on PSTMPV vs PSTMPVRAW.
+ * Configures LIV3/LIV4 receivers when required startup messages are missing.
  */
 
 #pragma once
 
 #include "nmea.h"
+
+enum class TeseoVariant : uint8_t { Unknown, Liv3, Liv4 };
+
+// Keep configuration attempts across receiver reconnects.
+struct TeseoStartupState {
+	TeseoVariant variant{TeseoVariant::Unknown};
+	bool version_queried{false};
+	bool tried_liv3{false};
+	bool tried_liv4{false};
+	bool complete{false};
+	bool configuration_blocked{false}; // Disable writes, not passive recovery.
+};
 
 /**
  * Satellite tracking entry for constellation-agnostic satellite buffer.
@@ -118,14 +130,57 @@ public:
 	GPSDriverTeseo(GPSCallbackPtr callback, void *callback_user,
 		       sensor_gps_s *gps_position,
 		       satellite_info_s *satellite_info,
-		       float heading_offset = 0.f);
+		       float heading_offset = 0.f, TeseoStartupState *startup_state = nullptr);
 
 	~GPSDriverTeseo() {}
+
+	int configure(unsigned &baudrate, const GPSConfig &config) override;
 
 protected:
 	int handleMessage(int len) override;
 
 private:
+
+	enum ConfigMessage : uint16_t {
+		RMC = 1 << 0, GGA = 1 << 1, GSA = 1 << 2, GST = 1 << 3,
+		GSV = 1 << 4, KFCOV = 1 << 5, PV = 1 << 6, PVRAW = 1 << 7
+	};
+	// GSV is optional and does not gate navigation publication.
+	static constexpr uint16_t Common = RMC | GGA | GSA | GST | KFCOV;
+	static constexpr unsigned VersionWaitMs = 5000;
+	static constexpr unsigned ObserveMs = 3000;
+	static constexpr unsigned VerifyMs = 10000;
+	TeseoStartupState _local_startup_state{};
+	TeseoStartupState &_startup_state;
+	char _config_line[512]{};
+	size_t _config_length{0};
+	uint16_t _config_messages{0};
+	unsigned _config_valid_sentences{0};
+	bool _config_read_error{false};
+	TeseoVariant _config_version{TeseoVariant::Unknown};
+	bool _config_version_conflict{false};
+	bool _config_query_received{false};
+	unsigned _config_query_id{0};
+	uint32_t _config_query_value{0};
+	unsigned _config_baudrate{0};
+
+	void configLogf(const char *format, ...);
+	bool configSend(const char *body);
+	bool configReadOnce(unsigned timeout_ms);
+	void configConsume(uint8_t byte);
+	void configSentence();
+	bool configFindBaudrate(unsigned preferred);
+	TeseoVariant configIdentify();
+	bool configObserve(TeseoVariant variant, unsigned timeout_ms);
+	bool configGetParameter(unsigned id, uint32_t &value);
+	bool configSetParameter(unsigned id, const char *value);
+	bool configApplyProfile(TeseoVariant variant);
+	int configFail(const char *reason);
+	static void configSleep(unsigned milliseconds) { gps_usleep(milliseconds * 1000); }
+	static unsigned configTargetBaudrate(TeseoVariant variant);
+	static const char *configVariantName(TeseoVariant variant);
+	static uint16_t configExpected(TeseoVariant variant);
+
 	void handlePSTMPV(char *bufptr);
 	void handlePSTMPVRAW(char *bufptr);
 	void handlePSTMKFCOV(char *bufptr);
